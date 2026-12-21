@@ -2,7 +2,7 @@
 Unit tests for fuzzy matching functionality.
 """
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, MagicMock, patch
 import sys
 import os
@@ -103,9 +103,10 @@ class TestFuzzyMatcher:
         mock_client = Mock()
         fuzzy_matcher = FuzzyMatcher(mock_client, time_window_minutes=240)  # 4 hours
 
-        # Photo taken at 11 PM on Dec 14
+        # Photo taken at 11 PM on Dec 14 (UTC). Timestamps parsed from Immich
+        # carry a zone, and the rule bounds below are UTC, so both are aware.
         exact_metadata = [
-            AssetMetadata("asset1", datetime(2025, 12, 14, 23, 0), None, None),
+            AssetMetadata("asset1", datetime(2025, 12, 14, 23, 0, tzinfo=timezone.utc), None, None),
         ]
 
         # Rule covers Dec 14 (midnight to midnight)
@@ -118,8 +119,8 @@ class TestFuzzyMatcher:
 
         # Without clamping: 11 PM - 4 hours = 7 PM Dec 14, 11 PM + 4 hours = 3 AM Dec 15
         # With clamping: Should not extend before rule start or after rule end
-        rule_start = datetime(2025, 12, 14, 5, 0, 0)
-        rule_end = datetime(2025, 12, 15, 5, 0, 0)
+        rule_start = datetime(2025, 12, 14, 5, 0, 0, tzinfo=timezone.utc)
+        rule_end = datetime(2025, 12, 15, 5, 0, 0, tzinfo=timezone.utc)
 
         # Start should be clamped to rule start if it would go earlier
         assert start >= rule_start
@@ -381,7 +382,7 @@ class TestValidation:
 
     def test_fuzzy_match_validation_invalid_string(self):
         """Test validation rejects fuzzy_match as string."""
-        from validation import ConfigValidator
+        from validation import ConfigValidator, ConfigValidationError
 
         config = {
             "mode": "add_only",
@@ -399,8 +400,8 @@ class TestValidation:
         }
 
         validator = ConfigValidator(config)
-        is_valid = validator.validate()
+        # validate() reports failures by raising (rules.py catches it)
+        with pytest.raises(ConfigValidationError, match="fuzzy_match"):
+            validator.validate()
 
-        assert is_valid is False
-        assert len(validator.errors) > 0
         assert any("fuzzy_match" in error and "boolean" in error for error in validator.errors)

@@ -378,7 +378,7 @@ class ImmichClient:
         url = f"{self.base_url}/albums"
 
         # Build album payload
-        payload = {
+        payload: Dict[str, Any] = {
             "albumName": album_name,
         }
 
