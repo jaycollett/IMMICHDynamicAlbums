@@ -625,6 +625,16 @@ docker compose run --rm immich-dynamic-albums python src/main.py --once
 docker compose run --rm immich-dynamic-albums python src/main.py --dry-run --once
 ```
 
+#### Upgrading from 0.6.x or earlier
+
+Since 0.7.0 the image runs as uid 1000 (`appuser`). Older images ran as root, so a `data/` directory they created holds root-owned SQLite files, and the new image fails with `attempt to write a readonly database`. The app now stops at startup with an error naming the fix. Give the directory to uid 1000 once, then start the container again:
+
+```bash
+docker compose down
+sudo chown -R 1000:1000 data
+docker compose up -d
+```
+
 ### Local Development (Without Docker)
 
 ```bash
@@ -815,7 +825,7 @@ Updating sharing for 'Album Name': Y user(s)
 ### Database Errors
 
 **Issues:**
-- ❌ `data/` directory not writable
+- ❌ `data/` directory not writable (`attempt to write a readonly database` after upgrading from 0.6.x or earlier: run `sudo chown -R 1000:1000 data`, see [Upgrading](#upgrading-from-06x-or-earlier))
 - ❌ Database locked by another process
 - ❌ Corrupted database
 

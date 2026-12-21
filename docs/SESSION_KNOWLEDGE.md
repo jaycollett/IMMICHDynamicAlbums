@@ -9,6 +9,13 @@ Dated, non-obvious learnings. Newest first. Correct entries in place when they t
 - The 0.7.0 image failed the Trivy gate on 4 Alpine HIGHs (busybox, busybox-binsh, ssl_client, sqlite-libs) and 5 Python HIGHs. The Python findings were all inside pip's vendored libraries: `pip/_vendor/msgpack` 1.1.2, `pip/_vendor/urllib3` 2.7.0, and `pkg_resources` from setuptools 70.3.0 (Trivy reads pip's `_vendor/vendor.txt`). They were counted twice because the image had two copies of pip, one from the python:3.13-alpine base in /usr/local and one in /opt/venv. The app's own urllib3 (2.8.1) was clean.
 - The fix removes pip from both places after the venv is built, deletes the ensurepip bundled wheel, and runs `apk upgrade --no-cache` in the runtime stage. The image does not need pip at runtime. The upstream base tag still shipped Alpine 3.25.1 with the old busybox and sqlite at the time, so a fresh pull alone would not have fixed the OS findings.
 
+## 2026-12-20: Upgrading to 0.7.x and config warnings
+
+- Since 0.7.0 the image runs as uid 1000 (`appuser`); earlier images ran as root. A `data/` directory created by an older image holds root-owned SQLite files, and the new image fails with `attempt to write a readonly database`. The fix on the host is `sudo chown -R 1000:1000 data`. This hit the production upgrade to 0.7.1.
+- When the schema is already current, nothing writes to SQLite at startup, so a read-only database used to fail later, in the middle of a sync. `Database` now does a write probe (CREATE TABLE inside BEGIN IMMEDIATE, then ROLLBACK) at startup, and main exits with the chown instruction. `BEGIN IMMEDIATE` alone does not detect a read-only file.
+- `filters:` has no date fields, so rule-level `taken_range_utc`/`created_range_utc` plus `filters:` is the only way to bound a filters rule by date. Both apply (AND). The old "Both old-style date ranges and new 'filters' section found" warning was wrong and is gone.
+- Rules written with `conditions:` count as having filters; the "No filters specified" warning used to fire for them (oma-opa).
+
 ## 2026-12-20: Immich v4.0.0 API changes (verified against the live server's /api/spec.json)
 
 ### Search paging and filters
