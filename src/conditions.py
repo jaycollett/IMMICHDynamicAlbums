@@ -489,6 +489,12 @@ class ConditionNode:
                     return None
                 combined_condition.person_ids = cond.person_ids
 
+            if cond.resolution:
+                if combined_condition.resolution and combined_condition.resolution != cond.resolution:
+                    # Two different resolution filters - keep them as separate AND leaves
+                    return None
+                combined_condition.resolution = cond.resolution
+
         # Successfully combined all conditions
         logger.debug(f"Combined {len(self.children)} AND leaves into single condition")
         return ConditionNode(ConditionType.LEAF, condition=combined_condition)

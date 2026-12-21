@@ -251,3 +251,40 @@ class TestStoredTimestamps:
     def test_utc_now_iso_keeps_naive_format(self):
         value = _utc_now_iso()
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?", value)
+
+
+class TestOptimizerKeepsResolution:
+    """Merging AND leaves must not drop a resolution filter."""
+
+    def test_merged_and_leaf_keeps_resolution(self):
+        node = ConditionNode.from_config({"and": [
+            {"asset_types": ["IMAGE"]},
+            {"resolution": {"include": [[1080, 2400]]}},
+        ]}).optimize()
+
+        assert node.node_type == ConditionType.LEAF
+        assert node.condition.asset_types == ["IMAGE"]
+        assert node.condition.resolution == [[1080, 2400]]
+
+    def test_merged_leaf_still_filters_by_resolution(self):
+        node = ConditionNode.from_config({"and": [
+            {"asset_types": ["IMAGE"]},
+            {"resolution": {"include": [[1080, 2400]]}},
+        ]}).optimize()
+        client = Mock()
+        client.search_assets.return_value = {"shot", "photo"}
+        client.get_asset_metadata.side_effect = lambda aid: {
+            "exifInfo": {"exifImageWidth": 1080, "exifImageHeight": 2400}
+            if aid == "shot" else {"exifImageWidth": 4032, "exifImageHeight": 3024}
+        }
+
+        assert node.evaluate(client) == {"shot"}
+
+    def test_two_different_resolution_filters_are_not_merged(self):
+        node = ConditionNode.from_config({"and": [
+            {"resolution": {"include": [[1080, 2400]]}},
+            {"resolution": {"include": [[1320, 2868]]}},
+        ]}).optimize()
+
+        assert node.node_type == ConditionType.AND
+        assert [c.condition.resolution for c in node.children] == [[[1080, 2400]], [[1320, 2868]]]
