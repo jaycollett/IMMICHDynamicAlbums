@@ -171,5 +171,65 @@ class TestAlbumSharing(unittest.TestCase):
         self.assertNotIn("albumUsers", payload)
 
 
+class TestUpdateAlbumSharing(unittest.TestCase):
+    """v4: sharing changes go through the album-user endpoints, not PATCH /albums/{id}."""
+
+    BASE = "https://immich.example.com/api/albums/album-1"
+
+    def setUp(self):
+        self.client = ImmichClient("https://immich.example.com/api", "test-api-key")
+        self.client.session = Mock()
+        self.client._user_cache = {"id": "owner-id"}
+
+    @staticmethod
+    def _resp(data=None):
+        r = Mock()
+        r.raise_for_status = Mock()
+        r.json.return_value = data
+        return r
+
+    def _album(self, users):
+        return {"id": "album-1", "albumUsers": [{"user": {"id": u}, "role": r} for u, r in users]}
+
+    def test_adds_switches_and_removes_viewers(self):
+        before = self._album([("owner-id", "owner"), ("keep", "viewer"), ("gone", "viewer"),
+                              ("editor-wanted", "editor"), ("editor-other", "editor")])
+        after = self._album([("owner-id", "owner"), ("keep", "viewer"), ("new", "viewer")])
+        self.client.session.get.side_effect = [self._resp(before), self._resp(after)]
+        self.client.session.put.return_value = self._resp([])
+        self.client.session.delete.return_value = self._resp(None)
+
+        result = self.client.update_album_sharing("album-1", ["owner-id", "keep", "new", "editor-wanted"])
+
+        self.assertEqual(result, after)
+        self.client.session.patch.assert_not_called()
+        put_calls = self.client.session.put.call_args_list
+        self.assertEqual(put_calls[0].args[0], f"{self.BASE}/users")
+        self.assertEqual(put_calls[0].kwargs["json"], {"albumUsers": [{"userId": "new", "role": "viewer"}]})
+        self.assertEqual(put_calls[1].args[0], f"{self.BASE}/user/editor-wanted")
+        self.assertEqual(put_calls[1].kwargs["json"], {"role": "viewer"})
+        self.assertEqual(len(put_calls), 2)
+        # Only the unwanted viewer is removed; owner and unrelated editors stay
+        self.client.session.delete.assert_called_once_with(f"{self.BASE}/user/gone")
+
+    def test_no_changes_needed_makes_no_writes(self):
+        album = self._album([("owner-id", "owner"), ("keep", "viewer")])
+        self.client.session.get.side_effect = [self._resp(album), self._resp(album)]
+
+        self.assertEqual(self.client.update_album_sharing("album-1", ["keep"]), album)
+        self.client.session.put.assert_not_called()
+        self.client.session.delete.assert_not_called()
+
+    def test_http_error_returns_none(self):
+        import requests
+        album = self._album([("owner-id", "owner")])
+        failing = self._resp()
+        failing.raise_for_status.side_effect = requests.exceptions.HTTPError("400")
+        self.client.session.get.return_value = self._resp(album)
+        self.client.session.put.return_value = failing
+
+        self.assertIsNone(self.client.update_album_sharing("album-1", ["new"]))
+
+
 if __name__ == "__main__":
     unittest.main()

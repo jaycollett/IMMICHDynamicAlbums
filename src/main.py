@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from immich_client import ImmichClient
+from immich_client import DEFAULT_MAX_REQUESTS_PER_SECOND, ImmichClient
 from database import Database
 from rules import RuleEngine, UserResolver, PeopleResolver
 
@@ -44,6 +44,10 @@ def load_env_config() -> dict:
         "share_with_all_users": share_with_all,
         "share_user_emails": share_user_emails,
         "allow_fuzzy_match": allow_fuzzy_match,
+        # Client-wide request ceiling; 0 disables pacing.
+        "max_requests_per_second": float(
+            os.getenv("IMMICH_MAX_REQUESTS_PER_SECOND", str(DEFAULT_MAX_REQUESTS_PER_SECOND))
+        ),
     }
 
     # Validate required config
@@ -238,7 +242,11 @@ def main():
     db_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize components
-    client = ImmichClient(env_config["base_url"], env_config["api_key"])
+    client = ImmichClient(
+        env_config["base_url"],
+        env_config["api_key"],
+        max_requests_per_second=env_config["max_requests_per_second"],
+    )
     db = Database(args.db_path)
 
     # Create PeopleResolver before RuleEngine (needed for condition tree building)
