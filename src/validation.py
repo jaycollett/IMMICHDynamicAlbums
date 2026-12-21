@@ -258,10 +258,11 @@ class ConfigValidator:
         if created_range:
             self._validate_date_range(created_range, "created_range_utc", context)
 
-        # Check that at least one filter is specified
+        # Check that at least one filter is specified (a date range, a
+        # filters: section, or a conditions: tree)
         has_taken = taken_range and (taken_range.get("start") or taken_range.get("end"))
         has_created = created_range and (created_range.get("start") or created_range.get("end"))
-        has_filters = "filters" in rule
+        has_filters = bool(rule.get("filters")) or bool(rule.get("conditions"))
 
         if not (has_taken or has_created or has_filters):
             self.warnings.append(
@@ -690,21 +691,11 @@ class ConfigValidator:
         if (has_old_taken or has_old_created) and not has_new_filters:
             # This is acceptable - old format is still supported
             logger.debug(f"{context}: Using backward-compatible date range format")
-        elif has_new_filters:
-            # Check if date ranges are duplicated in both places
-            if has_old_taken or has_old_created:
-                self.warnings.append(
-                    f"{context}: Both old-style date ranges and new 'filters' section found.\n"
-                    f"  The date ranges at the rule level will be used. Consider migrating to the new format:\n"
-                    f"  Old format:\n"
-                    f"    taken_range_utc:\n"
-                    f"      start: ...\n"
-                    f"  New format:\n"
-                    f"    filters:\n"
-                    f"      is_favorite: true\n"
-                    f"      asset_types: [IMAGE]\n"
-                    f"      # (date ranges stay at rule level for now)"
-                )
+        elif has_new_filters and (has_old_taken or has_old_created):
+            # Supported, not a conflict: filters: has no date fields, so
+            # rule-level ranges are the only way to bound a filters: rule.
+            # Both apply (date range AND filters).
+            logger.debug(f"{context}: Date range and filters both apply (AND)")
 
     def _format_error_message(self) -> str:
         """Format all validation errors into a comprehensive message."""

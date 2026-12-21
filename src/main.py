@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from immich_client import DEFAULT_MAX_REQUESTS_PER_SECOND, ImmichClient
-from database import Database
+from database import Database, DatabaseNotWritableError
 from rules import RuleEngine, UserResolver, PeopleResolver
 
 
@@ -273,7 +273,11 @@ def main():
         env_config["api_key"],
         max_requests_per_second=env_config["max_requests_per_second"],
     )
-    db = Database(args.db_path)
+    try:
+        db = Database(args.db_path)
+    except DatabaseNotWritableError as e:
+        logger.error(str(e))
+        sys.exit(1)
 
     # Create PeopleResolver before RuleEngine (needed for condition tree building)
     # We need to do a preliminary check to see if any rules use people filtering

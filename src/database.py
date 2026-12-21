@@ -2,6 +2,7 @@
 SQLite database for tracking analyzed assets and their album memberships.
 """
 import logging
+import os
 import sqlite3
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Set
@@ -13,6 +14,23 @@ logger = logging.getLogger(__name__)
 def _utc_now_iso() -> str:
     """Current UTC time as a naive ISO string, the format already stored."""
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+
+class DatabaseNotWritableError(RuntimeError):
+    """The SQLite database (or its directory) cannot be written."""
+
+
+def _not_writable_message(db_path: str, error: Exception) -> str:
+    data_dir = os.path.dirname(os.path.abspath(db_path))
+    uid = os.getuid() if hasattr(os, "getuid") else "?"
+    gid = os.getgid() if hasattr(os, "getgid") else "?"
+    return (
+        f"Database {db_path} is not writable ({error}). "
+        f"This process runs as uid {uid}, gid {gid}. Images before 0.7.0 ran as root, "
+        f"so a data directory they created holds root-owned files. On the host, run: "
+        f"sudo chown -R 1000:1000 <data dir> (mounted here at {data_dir}), "
+        f"for example 'sudo chown -R 1000:1000 data' next to docker-compose.yml, then restart."
+    )
 
 
 class Database:
@@ -30,8 +48,29 @@ class Database:
         """
         self.db_path = db_path
         self.conn = None
-        self._connect()
-        self._run_migrations()
+        try:
+            self._connect()
+            self._run_migrations()
+            self._check_writable()
+        except sqlite3.OperationalError as e:
+            if "readonly" in str(e).lower() or "read-only" in str(e).lower():
+                raise DatabaseNotWritableError(_not_writable_message(db_path, e)) from e
+            raise
+
+    def _check_writable(self):
+        """
+        Fail at startup, not mid-sync, if the database cannot be written.
+
+        Migrations only write when the schema changes, so a read-only file
+        would otherwise first fail on the first album update. The probe
+        table is created inside a transaction and rolled back.
+        """
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute("CREATE TABLE _write_probe (x INTEGER)")
+        finally:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
 
     def _connect(self):
         """Connect to the database."""
