@@ -288,3 +288,84 @@ class TestOptimizerKeepsResolution:
 
         assert node.node_type == ConditionType.AND
         assert [c.condition.resolution for c in node.children] == [[[1080, 2400]], [[1320, 2868]]]
+
+
+def _leaf(**kwargs):
+    from conditions import FilterCondition
+    return ConditionNode(ConditionType.LEAF, condition=FilterCondition(**kwargs))
+
+
+class TestMergeMatchNothing:
+    """Merged AND leaves that cannot match anything must return nothing."""
+
+    def test_unresolved_person_in_and_matches_nothing(self):
+        node = ConditionNode(ConditionType.AND, children=[
+            _leaf(is_favorite=True), _leaf(person_ids=[]),
+        ]).optimize()
+        client = Mock()
+        client.search_assets.return_value = {"fav1", "fav2"}
+
+        assert node.evaluate(client) == set()
+        assert node.evaluate(client, base_assets={"fav1", "x"}) == set()
+
+    def test_disjoint_asset_types_match_nothing(self):
+        node = ConditionNode(ConditionType.AND, children=[
+            _leaf(asset_types=["IMAGE"]), _leaf(asset_types=["VIDEO"]),
+        ]).optimize()
+        client = Mock()
+        client.search_assets.return_value = {"a"}
+
+        assert node.evaluate(client, base_assets={"a", "b", "c"}) == set()
+        client.search_assets.assert_not_called()
+
+    def test_unmerged_unresolved_person_leaf_matches_nothing(self):
+        client = Mock()
+        client.search_assets.return_value = {"a"}
+        assert _leaf(person_ids=[]).evaluate(client, base_assets={"a", "b"}) == set()
+
+    def test_old_filters_format_unresolved_person_matches_nothing(self):
+        rule = Rule({
+            "id": "r", "album_name": "A",
+            "taken_range_utc": {"start": "2025-12-25T05:00:00.000Z", "end": "2025-12-26T05:00:00.000Z"},
+            "filters": {"people": {"include": ["Nobody"]}},
+        })
+        client = Mock()
+        client.search_assets.return_value = {"x1", "x2"}
+
+        assert rule.execute(client, PeopleResolver(PEOPLE)) == set()
+
+
+class TestUnknownAtAndNode:
+    """Unknown means 'could still match': an AND sibling that excludes it wins."""
+
+    @staticmethod
+    def _resolution_leaf_client(second_leaf_result):
+        client = Mock()
+        client.search_assets.side_effect = [{"good", "u"}, second_leaf_result]
+
+        def fetch(asset_id):
+            if asset_id == "u":
+                raise RuntimeError("timeout")
+            return {"exifInfo": {"exifImageWidth": 1080, "exifImageHeight": 2400}}
+
+        client.get_asset_metadata.side_effect = fetch
+        return client
+
+    def _tree(self):
+        # Not optimized, so the two leaves are evaluated separately
+        return ConditionNode(ConditionType.AND, children=[
+            _leaf(asset_types=["IMAGE"], resolution=[[1080, 2400]]),
+            _leaf(camera_make="Apple"),
+        ])
+
+    def test_sibling_exclusion_clears_unknown(self):
+        client = self._resolution_leaf_client({"good"})
+        unknown = set()
+        assert self._tree().evaluate(client, unknown_asset_ids=unknown) == {"good"}
+        assert unknown == set()
+
+    def test_unknown_kept_when_siblings_allow_it(self):
+        client = self._resolution_leaf_client({"good", "u"})
+        unknown = set()
+        assert self._tree().evaluate(client, unknown_asset_ids=unknown) == {"good"}
+        assert unknown == {"u"}

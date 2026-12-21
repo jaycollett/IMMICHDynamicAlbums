@@ -50,9 +50,14 @@ class FilterCondition:
     # Resolution filter (list of [width, height] pairs)
     resolution: Optional[List[List[int]]] = None
 
+    # Set when the condition can never match (e.g. an unresolved person, or
+    # AND-merged asset types with no overlap). Evaluates to an empty set.
+    match_nothing: bool = False
+
     def has_filters(self) -> bool:
         """Check if this condition has any filters set."""
         return any([
+            self.match_nothing,
             self.is_favorite is not None,
             self.asset_types is not None,
             self.camera_make is not None,
@@ -67,6 +72,8 @@ class FilterCondition:
         parts = []
         if self.is_favorite is not None:
             parts.append(f"favorite={self.is_favorite}")
+        if self.match_nothing:
+            parts.append("match_nothing")
         if self.asset_types:
             parts.append(f"types={self.asset_types}")
         if self.camera_make:
@@ -281,21 +288,31 @@ class ConditionNode:
 
             logger.debug(f"AND node evaluating {len(self.children)} children")
             result = None
+            # Assets that match or might match every child so far. An asset
+            # left undecided by one child stays undecided only if no sibling
+            # rules it out.
+            possible: Optional[Set[str]] = None
             for i, child in enumerate(self.children):
                 logger.debug(f"AND child {i+1}/{len(self.children)}: {child.node_type}")
-                child_result = child.evaluate(client, base_assets, date_filters, unknown_asset_ids)
+                child_unknown: Optional[Set[str]] = set() if unknown_asset_ids is not None else None
+                child_result = child.evaluate(client, base_assets, date_filters, child_unknown)
                 logger.debug(f"AND child {i+1} returned {len(child_result)} assets")
-                if result is None:
+                child_possible = child_result | (child_unknown or set())
+                if result is None or possible is None:
                     result = child_result
+                    possible = child_possible
                 else:
                     result = result & child_result
+                    possible = possible & child_possible
                     logger.debug(f"AND intersection: {len(result)} assets remain")
 
-                # Early exit if result is empty
-                if not result:
+                # Early exit once nothing can match
+                if not possible:
                     logger.debug("AND early exit: empty result")
                     return set()
 
+            if unknown_asset_ids is not None and possible is not None and result is not None:
+                unknown_asset_ids |= possible - result
             return result if result is not None else set()
 
         elif self.node_type == ConditionType.OR:
@@ -332,6 +349,10 @@ class ConditionNode:
         Returns:
             Set of asset IDs matching this leaf condition
         """
+        if self.condition and self.condition.match_nothing:
+            logger.debug("Condition can never match - returning empty set")
+            return set()
+
         if not self.condition or not self.condition.has_filters():
             # No filters - return base assets or empty set
             return base_assets if base_assets is not None else set()
@@ -465,7 +486,7 @@ class ConditionNode:
                     )
                     if not combined_condition.asset_types:
                         # Empty intersection - no results possible
-                        return ConditionNode(ConditionType.LEAF, condition=FilterCondition())
+                        return ConditionNode(ConditionType.LEAF, condition=FilterCondition(match_nothing=True))
                 else:
                     combined_condition.asset_types = cond.asset_types
 
@@ -481,7 +502,11 @@ class ConditionNode:
                     return None
                 combined_condition.camera_model = cond.camera_model
 
-            if cond.person_ids:
+            if cond.match_nothing or (cond.person_ids is not None and not cond.person_ids):
+                # One AND operand can never match (e.g. unresolved person)
+                return ConditionNode(ConditionType.LEAF, condition=FilterCondition(match_nothing=True))
+
+            if cond.person_ids is not None:
                 if combined_condition.person_ids is not None:
                     # Can't combine multiple people filters in single API call
                     # Each people filter needs its own API call for proper OR/AND logic

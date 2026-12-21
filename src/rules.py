@@ -360,7 +360,12 @@ class Rule:
         condition_tree = self.condition_tree
         if self.filters and self.filters.include_people and people_resolver:
             alternatives = people_resolver.resolve_people_alternatives(self.filters.include_people)
-            if alternatives and condition_tree.condition:
+            if not alternatives:
+                # Same as the conditions format: a people filter with no
+                # resolvable person matches nothing, never "everyone".
+                logger.warning(f"Rule {self.id}: no valid people found for {self.filters.include_people}")
+                condition_tree = ConditionNode(ConditionType.LEAF, condition=FilterCondition(match_nothing=True))
+            elif condition_tree.condition:
                 logger.debug(f"Resolved {len(self.filters.include_people)} people to {len(alternatives)} ID combination(s)")
                 leaves = [
                     ConditionNode(
