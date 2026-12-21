@@ -93,8 +93,43 @@ class TestSearchAssetsCursorPagination:
             _make_response([{"id": "a2", "type": "IMAGE"}], next_cursor="same"),
         ])
 
-        with pytest.raises(RuntimeError, match="same cursor"):
+        with pytest.raises(RuntimeError, match="already returned"):
             client.search_assets(taken_after="2026-01-01T00:00:00.000Z")
+
+    def test_cursor_cycle_raises(self):
+        """A cursor seen earlier (not just the previous one) stops the loop."""
+        client = _client()
+        client.session.post = Mock(side_effect=[
+            _make_response([{"id": "a1", "type": "IMAGE"}], next_cursor="c1"),
+            _make_response([{"id": "a2", "type": "IMAGE"}], next_cursor="c2"),
+            _make_response([{"id": "a3", "type": "IMAGE"}], next_cursor="c1"),
+        ])
+
+        with pytest.raises(RuntimeError, match="already returned"):
+            client.search_assets(taken_after="2026-01-01T00:00:00.000Z")
+        assert client.session.post.call_count == 3
+
+    def test_empty_page_with_cursor_stops(self):
+        client = _client()
+        client.session.post = Mock(side_effect=[
+            _make_response([{"id": "a1", "type": "IMAGE"}], next_cursor="c1"),
+            _make_response([], next_cursor="c2"),
+        ])
+
+        assert client.search_assets(taken_after="2026-01-01T00:00:00.000Z") == {"a1"}
+        assert client.session.post.call_count == 2
+
+    def test_page_cap_raises_clear_error(self, monkeypatch):
+        import immich_client
+        monkeypatch.setattr(immich_client, "MAX_SEARCH_PAGES", 3)
+        client = _client()
+        client.session.post = Mock(side_effect=[
+            _make_response([{"id": f"a{i}", "type": "IMAGE"}], next_cursor=f"c{i}") for i in range(10)
+        ])
+
+        with pytest.raises(RuntimeError, match="exceeded 3 pages"):
+            client.search_assets(taken_after="2026-01-01T00:00:00.000Z")
+        assert client.session.post.call_count == 3
 
     def test_page_size_capped_at_server_max(self):
         client = _client()
@@ -128,7 +163,26 @@ class TestSearchAssetsFilterPayload:
         client.search_assets(**kwargs)
         payload = _payloads(client)[0]
         assert not (self.DEPRECATED_TOP_LEVEL & payload.keys())
-        return payload["filter"]
+        search_filter = dict(payload["filter"])
+        assert search_filter.pop("trashedAt") == {"eq": None}
+        return search_filter
+
+    def test_trash_excluded_on_every_page(self):
+        """v4 filter searches include trash unless trashedAt is null is sent."""
+        client = _client()
+        client.session.post = Mock(side_effect=[
+            _make_response([{"id": "a1", "type": "IMAGE"}], next_cursor="c1"),
+            _make_response([{"id": "a2", "type": "IMAGE"}], next_cursor=None),
+        ])
+        client.search_assets(taken_after="2026-01-01T00:00:00.000Z")
+        for payload in _payloads(client):
+            assert payload["filter"]["trashedAt"] == {"eq": None}
+
+    def test_caller_trashed_filter_wins(self):
+        client = _client()
+        client.session.post = Mock(side_effect=[_make_response([], next_cursor=None)])
+        list(client._iter_search_assets({"trashedAt": {"ne": None}}))
+        assert _payloads(client)[0]["filter"] == {"trashedAt": {"ne": None}}
 
     def test_taken_range_is_inclusive_date_filter(self):
         f = self._search(taken_after="2025-12-25T05:00:00.000Z", taken_before="2025-12-26T05:00:00.000Z")
@@ -166,7 +220,7 @@ class TestGetAlbumAssets:
 
         assert client.get_album_assets("album-1") == {"a1", "a2"}
         payloads = _payloads(client)
-        assert payloads[0]["filter"] == {"albumIds": {"any": ["album-1"]}}
+        assert payloads[0]["filter"] == {"trashedAt": {"eq": None}, "albumIds": {"any": ["album-1"]}}
         assert payloads[1]["cursor"] == "c1"
 
 
@@ -194,6 +248,17 @@ class TestGetAllPeoplePagination:
         assert [p["id"] for p in people] == ["p1", "p2", "p3"]
         pages = [call.kwargs["params"]["page"] for call in client.session.get.call_args_list]
         assert pages == [1, 2]
+
+    def test_stops_once_total_reached(self):
+        client = _client()
+        client.session.get = Mock(side_effect=[
+            self._people_response([{"id": "p1"}, {"id": "p2"}], True),
+            self._people_response([{"id": "p3"}], True),
+            self._people_response([{"id": "never"}], False),
+        ])
+
+        assert [p["id"] for p in client.get_all_people()] == ["p1", "p2", "p3"]
+        assert client.session.get.call_count == 2
 
     def test_stops_on_empty_page_even_if_flag_set(self):
         client = _client()

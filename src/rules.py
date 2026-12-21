@@ -2,7 +2,8 @@
 Rule parsing and execution for dynamic album management.
 """
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import product
 from typing import Dict, List, Optional, Set
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -90,7 +91,15 @@ class UserResolver:
 
 
 class PeopleResolver:
-    """Resolves people names to person IDs."""
+    """
+    Resolves people names to person IDs.
+
+    Immich allows several people with the same name (usually face clusters of
+    one person that were never merged). Every ID for a name is kept, and a
+    rule naming that person matches photos of ANY of those IDs, so no photos
+    are dropped because the wrong cluster happened to be picked. A warning
+    lists the duplicates; merging them in Immich removes it.
+    """
 
     def __init__(self, all_people: List[Dict]):
         """
@@ -100,11 +109,58 @@ class PeopleResolver:
             all_people: List of people dicts with id, name, etc.
         """
         self.all_people = all_people
-        self.name_to_id = {person["name"]: person["id"] for person in all_people}
+        self.name_to_ids: Dict[str, List[str]] = {}
+        for person in all_people:
+            name = person.get("name")
+            if name:
+                self.name_to_ids.setdefault(name, []).append(person["id"])
+        for ids in self.name_to_ids.values():
+            ids.sort()
+        # First (sorted) ID per name; kept for callers that need one ID.
+        self.name_to_id = {name: ids[0] for name, ids in self.name_to_ids.items()}
+
+        duplicates = {name: ids for name, ids in self.name_to_ids.items() if len(ids) > 1}
+        if duplicates:
+            details = "; ".join(f"'{name}': {', '.join(ids)}" for name, ids in sorted(duplicates.items()))
+            logger.warning(
+                f"{len(duplicates)} people names are used by more than one person in Immich. "
+                f"Rules naming them match photos of any of the IDs. Merge them in Immich to clear this: {details}"
+            )
+
+    def resolve_people_alternatives(self, names: List[str]) -> Optional[List[List[str]]]:
+        """
+        Resolve people names to every combination of person IDs.
+
+        Each inner list is one AND set for the search (all of those people).
+        A name shared by several people yields one combination per ID, to be
+        ORed together by the caller.
+
+        Args:
+            names: List of person names
+
+        Returns:
+            List of person-ID combinations, or None if no valid people found
+        """
+        if not names:
+            return None
+
+        choices = []
+        for name in names:
+            if name in self.name_to_ids:
+                choices.append(self.name_to_ids[name])
+            else:
+                logger.warning(f"Person '{name}' not found in Immich")
+
+        if not choices:
+            return None
+        return [list(combo) for combo in product(*choices)]
 
     def resolve_people_names(self, names: List[str]) -> Optional[List[str]]:
         """
-        Resolve people names to person IDs.
+        Resolve people names to person IDs (first ID per name).
+
+        Prefer resolve_people_alternatives, which keeps every ID for names
+        shared by several people.
 
         Args:
             names: List of person names
@@ -112,17 +168,8 @@ class PeopleResolver:
         Returns:
             List of person IDs, or None if no valid people found
         """
-        if not names:
-            return None
-
-        resolved_ids = []
-        for name in names:
-            if name in self.name_to_id:
-                resolved_ids.append(self.name_to_id[name])
-            else:
-                logger.warning(f"Person '{name}' not found in Immich")
-
-        return resolved_ids if resolved_ids else None
+        alternatives = self.resolve_people_alternatives(names)
+        return alternatives[0] if alternatives else None
 
 
 @dataclass
@@ -215,6 +262,8 @@ class Rule:
         self.id = rule_config["id"]
         self.album_name = rule_config["album_name"]
         self.description = rule_config.get("description")
+        # Filled by execute(): assets whose match could not be decided
+        self.unknown_asset_ids: Set[str] = set()
 
         # Date range filters (maintained at top level for backward compatibility)
         taken_range = rule_config.get("taken_range_utc", {})
@@ -306,14 +355,21 @@ class Rule:
         if self.created_before:
             date_filters["created_before"] = self.created_before
 
-        # For backward compatibility: resolve people in old filters format
+        # For backward compatibility: resolve people in old filters format.
+        # A name shared by several people expands into an OR over each ID.
+        condition_tree = self.condition_tree
         if self.filters and self.filters.include_people and people_resolver:
-            include_people_ids = people_resolver.resolve_people_names(self.filters.include_people)
-            if include_people_ids:
-                logger.debug(f"Resolved {len(self.filters.include_people)} people to {len(include_people_ids)} IDs")
-                # Add people to the condition tree's leaf node
-                if self.condition_tree.condition:
-                    self.condition_tree.condition.person_ids = include_people_ids
+            alternatives = people_resolver.resolve_people_alternatives(self.filters.include_people)
+            if alternatives and condition_tree.condition:
+                logger.debug(f"Resolved {len(self.filters.include_people)} people to {len(alternatives)} ID combination(s)")
+                leaves = [
+                    ConditionNode(
+                        ConditionType.LEAF,
+                        condition=replace(condition_tree.condition, person_ids=combo),
+                    )
+                    for combo in alternatives
+                ]
+                condition_tree = leaves[0] if len(leaves) == 1 else ConditionNode(ConditionType.OR, children=leaves)
 
         # Get base asset set from date-range query (if we have date filters)
         base_assets = None
@@ -326,14 +382,25 @@ class Rule:
             )
             logger.debug(f"Base assets from date range: {len(base_assets)}")
 
-        # Evaluate condition tree
-        asset_ids = self.condition_tree.evaluate(
+        # Evaluate condition tree. Assets whose match could not be decided
+        # (e.g. a failed metadata fetch) are collected so sync mode keeps
+        # their existing membership instead of removing them.
+        unknown_asset_ids: Set[str] = set()
+        asset_ids = condition_tree.evaluate(
             client,
             base_assets=base_assets,
-            date_filters=date_filters if date_filters else None
+            date_filters=date_filters if date_filters else None,
+            unknown_asset_ids=unknown_asset_ids,
         )
+        unknown_asset_ids -= asset_ids
+        self.unknown_asset_ids = unknown_asset_ids
 
         logger.info(f"Rule {self.id} matched {len(asset_ids)} assets")
+        if unknown_asset_ids:
+            logger.warning(
+                f"Rule {self.id}: {len(unknown_asset_ids)} assets could not be checked; "
+                "they are not added, and any existing membership is kept"
+            )
         return asset_ids
 
 
@@ -581,6 +648,17 @@ class RuleEngine:
         # Use global default
         return global_share_user_ids
 
+    @staticmethod
+    def _describe_users(user_ids: List[str], user_resolver: Optional['UserResolver']) -> str:
+        """Render user IDs as emails where known, for log lines."""
+        if not user_ids:
+            return "[]"
+        names = []
+        for uid in user_ids:
+            email = user_resolver.id_to_email.get(uid) if user_resolver else None
+            names.append(email or uid)
+        return "[" + ", ".join(names) + "]"
+
     def sync_rule(
         self,
         rule: Rule,
@@ -661,107 +739,91 @@ class RuleEngine:
 
         # Find or create the album
         album = client.find_album_by_name(rule.album_name)
+        share_ids = self._resolve_share_user_ids(rule, global_share_user_ids, user_resolver)
 
         if not album:
             # New album - create with sharing
             if dry_run:
-                logger.info(f"[DRY RUN] Would create album: {rule.album_name}")
+                share_note = f", shared with {len(share_ids)} user(s)" if share_ids else ""
+                logger.info(f"[DRY RUN] Would create album: {rule.album_name}{share_note}")
             else:
-                share_ids = self._resolve_share_user_ids(rule, global_share_user_ids, user_resolver)
                 logger.info(f"Creating album: {rule.album_name}")
                 album = client.create_album(
                     album_name=rule.album_name,
                     description=rule.description,
                     share_user_ids=share_ids,
                 )
-        else:
+        elif share_ids is not None and user_resolver:
             # Existing album - update sharing if needed
-            if not dry_run and user_resolver:
-                share_ids = self._resolve_share_user_ids(rule, global_share_user_ids, user_resolver)
-
-                if share_ids is not None and client.has_sharing_changed(album, share_ids):
-                    logger.info(f"Updating sharing for '{rule.album_name}': {len(share_ids)} user(s)")
-                    updated_album = client.update_album_sharing(album["id"], share_ids)
+            owner_id = client.get_my_user()["id"]
+            desired_share_ids = [uid for uid in share_ids if uid != owner_id]
+            if client.has_sharing_changed(album, desired_share_ids):
+                if dry_run:
+                    plan = client.plan_album_sharing(album, desired_share_ids)
+                    logger.info(
+                        f"[DRY RUN] Would update sharing for '{rule.album_name}': "
+                        f"add viewers {self._describe_users(plan['add'], user_resolver)}, "
+                        f"remove viewers {self._describe_users(plan['remove'], user_resolver)} "
+                        "(editors are never demoted)"
+                    )
+                else:
+                    logger.info(f"Updating sharing for '{rule.album_name}': {len(desired_share_ids)} user(s)")
+                    updated_album = client.update_album_sharing(album["id"], desired_share_ids)
                     if updated_album:
                         album = updated_album  # Use updated album data
+            elif dry_run:
+                logger.info(f"[DRY RUN] Sharing for '{rule.album_name}' is already up to date")
 
         album_id = album.get("id") if album else None
 
-        if self.mode == "add_only":
-            # Add-only mode: just add new assets
-            if album_id:
-                # Get assets we've already added (Dict[asset_id -> match_type])
-                known_assets = db.get_album_assets_for_rule(rule.id, album_id)
-                known_asset_ids = set(known_assets.keys())
+        if album_id:
+            # Get assets we've already added (Dict[asset_id -> match_type])
+            known_assets = db.get_album_assets_for_rule(rule.id, album_id)
+            known_asset_ids = set(known_assets.keys())
 
-                # Split new additions by type
-                exact_to_add = desired_asset_ids - known_asset_ids
-                fuzzy_to_add = fuzzy_asset_ids - known_asset_ids
+            # Split new additions by type
+            exact_to_add = desired_asset_ids - known_asset_ids
+            fuzzy_to_add = fuzzy_asset_ids - known_asset_ids
 
-                if exact_to_add or fuzzy_to_add:
-                    total_to_add = len(exact_to_add) + len(fuzzy_to_add)
-                    if dry_run:
-                        logger.info(f"[DRY RUN] Would add {total_to_add} assets to {rule.album_name} ({len(exact_to_add)} exact, {len(fuzzy_to_add)} fuzzy)")
-                    else:
-                        # Add exact matches
-                        if exact_to_add:
-                            logger.info(f"Adding {len(exact_to_add)} exact match assets to {rule.album_name}")
-                            client.add_assets_to_album(album_id, exact_to_add)
-                            db.record_album_membership(rule.id, album_id, rule.album_name, exact_to_add, match_type='exact')
-                            stats["assets_added"] += len(exact_to_add)
+            # Sync mode removes assets that no longer match (exact or fuzzy),
+            # but never ones whose match could not be decided this run.
+            to_remove: Set[str] = set()
+            if self.mode != "add_only":
+                kept_unknown = (known_asset_ids - all_asset_ids) & rule.unknown_asset_ids
+                to_remove = known_asset_ids - all_asset_ids - rule.unknown_asset_ids
+                if kept_unknown:
+                    logger.warning(
+                        f"Keeping {len(kept_unknown)} assets in {rule.album_name} whose match "
+                        "could not be checked this run"
+                    )
 
-                        # Add fuzzy matches
-                        if fuzzy_to_add:
-                            logger.info(f"Adding {len(fuzzy_to_add)} fuzzy match assets to {rule.album_name}")
-                            client.add_assets_to_album(album_id, fuzzy_to_add)
-                            db.record_album_membership(rule.id, album_id, rule.album_name, fuzzy_to_add, match_type='fuzzy')
-                            stats["assets_added"] += len(fuzzy_to_add)
+            if exact_to_add or fuzzy_to_add:
+                total_to_add = len(exact_to_add) + len(fuzzy_to_add)
+                if dry_run:
+                    logger.info(f"[DRY RUN] Would add {total_to_add} assets to {rule.album_name} ({len(exact_to_add)} exact, {len(fuzzy_to_add)} fuzzy)")
                 else:
-                    logger.info(f"No new assets to add for rule {rule.id}")
-        else:
-            # True sync mode: add missing, remove extras
-            if album_id:
-                # Get assets we've already added (Dict[asset_id -> match_type])
-                known_assets = db.get_album_assets_for_rule(rule.id, album_id)
-                known_asset_ids = set(known_assets.keys())
+                    for to_add, match_type in ((exact_to_add, "exact"), (fuzzy_to_add, "fuzzy")):
+                        if not to_add:
+                            continue
+                        logger.info(f"Adding {len(to_add)} {match_type} match assets to {rule.album_name}")
+                        # Record only assets Immich confirmed are in the album
+                        added = client.add_assets_to_album(album_id, to_add)
+                        db.record_album_membership(rule.id, album_id, rule.album_name, added, match_type=match_type)
+                        stats["assets_added"] += len(added)
+            elif self.mode == "add_only":
+                logger.info(f"No new assets to add for rule {rule.id}")
 
-                # Split additions by type
-                exact_to_add = desired_asset_ids - known_asset_ids
-                fuzzy_to_add = fuzzy_asset_ids - known_asset_ids
+            if to_remove:
+                if dry_run:
+                    logger.info(f"[DRY RUN] Would remove {len(to_remove)} assets from {rule.album_name}")
+                else:
+                    logger.info(f"Removing {len(to_remove)} assets from {rule.album_name}")
+                    client.remove_assets_from_album(album_id, to_remove)
+                    db.remove_album_memberships(rule.id, album_id, to_remove)
+                    stats["assets_removed"] = len(to_remove)
 
-                # Remove assets that are no longer matched (exact or fuzzy)
-                to_remove = known_asset_ids - all_asset_ids
-
-                if exact_to_add or fuzzy_to_add:
-                    total_to_add = len(exact_to_add) + len(fuzzy_to_add)
-                    if dry_run:
-                        logger.info(f"[DRY RUN] Would add {total_to_add} assets to {rule.album_name} ({len(exact_to_add)} exact, {len(fuzzy_to_add)} fuzzy)")
-                    else:
-                        # Add exact matches
-                        if exact_to_add:
-                            logger.info(f"Adding {len(exact_to_add)} exact match assets to {rule.album_name}")
-                            client.add_assets_to_album(album_id, exact_to_add)
-                            db.record_album_membership(rule.id, album_id, rule.album_name, exact_to_add, match_type='exact')
-                            stats["assets_added"] += len(exact_to_add)
-
-                        # Add fuzzy matches
-                        if fuzzy_to_add:
-                            logger.info(f"Adding {len(fuzzy_to_add)} fuzzy match assets to {rule.album_name}")
-                            client.add_assets_to_album(album_id, fuzzy_to_add)
-                            db.record_album_membership(rule.id, album_id, rule.album_name, fuzzy_to_add, match_type='fuzzy')
-                            stats["assets_added"] += len(fuzzy_to_add)
-
-                if to_remove:
-                    if dry_run:
-                        logger.info(f"[DRY RUN] Would remove {len(to_remove)} assets from {rule.album_name}")
-                    else:
-                        logger.info(f"Removing {len(to_remove)} assets from {rule.album_name}")
-                        client.remove_assets_from_album(album_id, to_remove)
-                        db.remove_album_memberships(rule.id, album_id, to_remove)
-                        stats["assets_removed"] = len(to_remove)
-
-                if not exact_to_add and not fuzzy_to_add and not to_remove:
-                    logger.info(f"Album {rule.album_name} is already in sync")
+            if self.mode != "add_only" and not exact_to_add and not fuzzy_to_add and not to_remove:
+                logger.info(f"Album {rule.album_name} is already in sync")
 
         return stats
 

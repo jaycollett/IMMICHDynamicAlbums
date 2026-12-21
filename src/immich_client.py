@@ -19,6 +19,18 @@ DEFAULT_MAX_REQUESTS_PER_SECOND = 25.0
 # Immich caps search page size at 1000 (validated server-side since v4).
 MAX_SEARCH_PAGE_SIZE = 1000
 
+# Hard stop for one search. 10,000 pages of 1000 is ten million assets, far
+# past any real library, so hitting it means the server is misbehaving.
+MAX_SEARCH_PAGES = 10_000
+
+# (connect, read) timeout applied when a caller does not pass one.
+DEFAULT_TIMEOUT = (10, 120)
+
+# Retry pacing for 429s: never retry sooner than this unless the server's
+# Retry-After says so, and never wait longer than the cap on a Retry-After.
+MIN_RETRY_BACKOFF_SECONDS = 4.0
+MAX_RETRY_AFTER_SECONDS = 60.0
+
 
 class _RateLimiter:
     """Thread-safe limiter that spaces requests at least 1/rate seconds apart."""
@@ -41,29 +53,67 @@ class _RateLimiter:
 
 
 class _PacedHTTPAdapter(HTTPAdapter):
-    """HTTPAdapter that waits on a shared rate limiter before every request."""
+    """
+    HTTPAdapter that waits on a shared rate limiter before every request and
+    applies DEFAULT_TIMEOUT when the caller gave none.
+    """
 
     def __init__(self, limiter: _RateLimiter, **kwargs: Any):
         self._limiter = limiter
         super().__init__(**kwargs)
 
     def send(self, request, **kwargs):  # type: ignore[override]
+        # requests always passes timeout (None when unset), so setdefault
+        # would never apply; replace None explicitly.
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = DEFAULT_TIMEOUT
         self._limiter.wait()
         return super().send(request, **kwargs)
 
 
-def _build_retry() -> Retry:
+class _PacedRetry(Retry):
+    """
+    Retry that waits at least MIN_RETRY_BACKOFF_SECONDS between attempts
+    (stock urllib3 retries the first time immediately), caps Retry-After at
+    MAX_RETRY_AFTER_SECONDS, and then queues on the shared rate limiter so
+    retried requests count toward the same request budget.
+    """
+
+    limiter: Optional[_RateLimiter] = None
+
+    def new(self, **kw: Any) -> "_PacedRetry":
+        retry = super().new(**kw)
+        retry.limiter = self.limiter
+        return retry  # type: ignore[return-value]
+
+    def retry_delay(self, response: Any = None) -> float:
+        """Seconds to wait before the next attempt."""
+        if self.respect_retry_after_header and response is not None:
+            retry_after = self.get_retry_after(response)
+            if retry_after is not None:
+                return max(0.0, min(retry_after, MAX_RETRY_AFTER_SECONDS))
+        return max(MIN_RETRY_BACKOFF_SECONDS, self.get_backoff_time())
+
+    def sleep(self, response: Any = None) -> None:
+        delay = self.retry_delay(response)
+        if delay > 0:
+            time.sleep(delay)
+        if self.limiter is not None:
+            self.limiter.wait()
+
+
+def _build_retry(limiter: Optional[_RateLimiter] = None) -> Retry:
     """
     Retry policy for rate-limited responses only.
 
     429 is retried for every method: HAProxy rejects the request before it
     reaches Immich, so a retried POST cannot double-apply. Retry-After is
-    honored when present; otherwise backoff is 0, 4, 8, 16, 32s, which
-    outlasts the edge's 10s counting window. Connection and read errors keep
-    the previous no-retry behavior. After the last attempt the 429 response is
-    returned so raise_for_status() raises as before.
+    honored when present (capped at 60s); otherwise waits are 4, 4, 8, 16,
+    32s, which outlasts the edge's 10s counting window. Connection and read
+    errors keep the previous no-retry behavior. After the last attempt the 429
+    response is returned so raise_for_status() raises as before.
     """
-    return Retry(
+    retry = _PacedRetry(
         total=None,
         connect=0,
         read=0,
@@ -75,6 +125,8 @@ def _build_retry() -> Retry:
         respect_retry_after_header=True,
         raise_on_status=False,
     )
+    retry.limiter = limiter
+    return retry
 
 
 def _date_range(after: Optional[str], before: Optional[str]) -> Dict[str, str]:
@@ -119,7 +171,7 @@ class ImmichClient:
             self._rate_limiter,
             pool_connections=50,
             pool_maxsize=50,
-            max_retries=_build_retry(),
+            max_retries=_build_retry(self._rate_limiter),
         )
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
@@ -152,7 +204,8 @@ class ImmichClient:
         Get all people (faces) from the server.
 
         GET /people is paginated (500 per page by default); follows
-        hasNextPage until the last page so no person is dropped.
+        hasNextPage until the last page so no person is dropped. Also stops
+        on an empty page or once `total` people have been read.
 
         Returns:
             List of people dicts with id, name, etc.
@@ -166,7 +219,10 @@ class ImmichClient:
             data = response.json()
             batch = data.get("people", [])
             people.extend(batch)
-            if not data.get("hasNextPage") or not batch:
+            total = data.get("total")
+            if not batch or not data.get("hasNextPage"):
+                break
+            if isinstance(total, int) and len(people) >= total:
                 break
             page += 1
         return people
@@ -193,6 +249,10 @@ class ImmichClient:
         Yield every asset matching a v4 search filter, following nextCursor
         until the server stops returning one.
 
+        Trashed assets are excluded (trashedAt is null) unless the caller's
+        filter sets trashedAt itself. The legacy search excluded trash by
+        default; the v4 filter search does not.
+
         Args:
             search_filter: SearchFilter object for POST /search/metadata
             page_size: Results per request (capped at 1000 by the server)
@@ -202,7 +262,9 @@ class ImmichClient:
         """
         url = f"{self.base_url}/search/metadata"
         size = max(1, min(page_size, MAX_SEARCH_PAGE_SIZE))
+        search_filter = {"trashedAt": {"eq": None}, **search_filter}
         cursor: Optional[str] = None
+        seen_cursors: Set[str] = set()
         page_num = 1
 
         while True:
@@ -215,16 +277,23 @@ class ImmichClient:
             response.raise_for_status()
             assets = response.json().get("assets", {})
 
-            yield from assets.get("items", [])
+            items = assets.get("items", [])
+            yield from items
 
             next_cursor = assets.get("nextCursor")
-            if not next_cursor:
+            if not next_cursor or not items:
                 return
-            if next_cursor == cursor:
+            if next_cursor in seen_cursors:
                 raise RuntimeError(
-                    f"Immich search returned the same cursor twice (page {page_num}); "
+                    f"Immich search returned a cursor it already returned (page {page_num}); "
                     "stopping to avoid an infinite loop"
                 )
+            if page_num >= MAX_SEARCH_PAGES:
+                raise RuntimeError(
+                    f"Immich search exceeded {MAX_SEARCH_PAGES} pages; stopping. "
+                    "The server keeps returning a nextCursor, which suggests a paging bug."
+                )
+            seen_cursors.add(next_cursor)
             cursor = next_cursor
             page_num += 1
 
@@ -414,15 +483,44 @@ class ImmichClient:
         response.raise_for_status()
         return response.json()
 
+    @staticmethod
+    def plan_album_sharing(album: Dict, share_user_ids: List[str]) -> Dict[str, List[str]]:
+        """
+        Work out which sharing changes an album needs.
+
+        A desired user counts as already shared if they hold any role on the
+        album (viewer, editor or owner), so editors are never demoted. The
+        album owner is never part of the desired set. Only viewers who are no
+        longer desired are removed; editors set by hand are left alone.
+
+        Args:
+            album: Album dict containing albumUsers
+            share_user_ids: User IDs that should have access
+
+        Returns:
+            {"add": [...], "remove": [...]} with sorted user IDs
+        """
+        roles = {
+            entry["user"]["id"]: entry.get("role")
+            for entry in album.get("albumUsers", [])
+        }
+        owners = {uid for uid, role in roles.items() if role == "owner"}
+        desired = set(share_user_ids) - owners
+        return {
+            "add": sorted(uid for uid in desired if uid not in roles),
+            "remove": sorted(
+                uid for uid, role in roles.items()
+                if role == "viewer" and uid not in desired
+            ),
+        }
+
     def update_album_sharing(self, album_id: str, share_user_ids: List[str]) -> Optional[Dict]:
         """
         Update sharing settings for an existing album.
 
         Immich's album update body (PATCH /albums/{id}) has no albumUsers
         field and silently drops it, so sharing is changed through the
-        album-user endpoints instead: desired users are added as viewers (or
-        switched to viewer), and viewers no longer desired are removed.
-        Editors outside the desired list and the owner are left untouched.
+        album-user endpoints instead. See plan_album_sharing for the rules.
 
         Args:
             album_id: ID of the album to update
@@ -433,40 +531,24 @@ class ImmichClient:
         """
         me = self.get_my_user()
         album_url = f"{self.base_url}/albums/{album_id}"
-        desired = {uid for uid in share_user_ids if uid != me["id"]}
+        desired = [uid for uid in share_user_ids if uid != me["id"]]
 
         try:
             response = self.session.get(album_url)
             response.raise_for_status()
-            current_roles = {
-                entry["user"]["id"]: entry.get("role")
-                for entry in response.json().get("albumUsers", [])
-            }
-
-            to_add = sorted(uid for uid in desired if uid not in current_roles)
-            to_make_viewer = sorted(
-                uid for uid in desired
-                if uid in current_roles and current_roles[uid] not in ("viewer", "owner")
-            )
-            to_remove = sorted(
-                uid for uid, role in current_roles.items()
-                if role == "viewer" and uid not in desired
-            )
+            plan = self.plan_album_sharing(response.json(), desired)
             logger.debug(
-                f"Updating album {album_id} sharing: add {len(to_add)}, "
-                f"set viewer {len(to_make_viewer)}, remove {len(to_remove)}"
+                f"Updating album {album_id} sharing: add {len(plan['add'])}, "
+                f"remove {len(plan['remove'])}"
             )
 
-            if to_add:
+            if plan["add"]:
                 response = self.session.put(
                     f"{album_url}/users",
-                    json={"albumUsers": [{"userId": uid, "role": "viewer"} for uid in to_add]},
+                    json={"albumUsers": [{"userId": uid, "role": "viewer"} for uid in plan["add"]]},
                 )
                 response.raise_for_status()
-            for uid in to_make_viewer:
-                response = self.session.put(f"{album_url}/user/{uid}", json={"role": "viewer"})
-                response.raise_for_status()
-            for uid in to_remove:
+            for uid in plan["remove"]:
                 response = self.session.delete(f"{album_url}/user/{uid}")
                 response.raise_for_status()
 
@@ -488,32 +570,33 @@ class ImmichClient:
         Returns:
             True if sharing needs to be updated, False otherwise
         """
-        # Extract current viewer user IDs (exclude owner/editor roles)
-        # Note: API returns albumUsers with nested user object: {"user": {"id": "..."}, "role": "..."}
-        current_user_ids = {
-            user["user"]["id"]
-            for user in album.get("albumUsers", [])
-            if user.get("role") == "viewer"
-        }
+        plan = self.plan_album_sharing(album, desired_user_ids)
+        return bool(plan["add"] or plan["remove"])
 
-        # Compare with desired state
-        return current_user_ids != set(desired_user_ids)
-
-    def add_assets_to_album(self, album_id: str, asset_ids: Set[str], chunk_size: int = 500) -> None:
+    def add_assets_to_album(self, album_id: str, asset_ids: Set[str], chunk_size: int = 500) -> Set[str]:
         """
         Add assets to an album.
+
+        Immich answers with one result per ID. Only IDs that were added, or
+        were already in the album (error "duplicate"), are returned; every
+        other failure is logged and left out so callers do not record it as
+        a member.
 
         Args:
             album_id: ID of the album
             asset_ids: Set of asset IDs to add
             chunk_size: Number of assets to add per request
+
+        Returns:
+            Set of asset IDs that are now in the album
         """
         if not asset_ids:
             logger.debug(f"No assets to add to album {album_id}")
-            return
+            return set()
 
         url = f"{self.base_url}/albums/{album_id}/assets"
         asset_list = list(asset_ids)
+        in_album: Set[str] = set()
 
         # Process in chunks
         for i in range(0, len(asset_list), chunk_size):
@@ -523,8 +606,40 @@ class ImmichClient:
             logger.info(f"Adding {len(chunk)} assets to album {album_id}")
             response = self.session.put(url, json=payload)
             response.raise_for_status()
+            in_album |= self._ids_in_album(response.json(), chunk, album_id)
 
-            time.sleep(0.1)  # Be nice to the API
+        return in_album
+
+    @staticmethod
+    def _ids_in_album(results: Any, chunk: List[str], album_id: str) -> Set[str]:
+        """Pick the IDs that ended up in the album from a BulkIdResponseDto list."""
+        if not isinstance(results, list):
+            logger.warning(
+                f"Unexpected add-assets response for album {album_id}; "
+                f"not recording {len(chunk)} assets as members"
+            )
+            return set()
+
+        ok: Set[str] = set()
+        failures: Dict[str, List[str]] = {}
+        for result in results:
+            asset_id = result.get("id")
+            if not asset_id:
+                continue
+            if result.get("success") or result.get("error") == "duplicate":
+                ok.add(asset_id)
+            else:
+                failures.setdefault(result.get("error") or "unknown", []).append(asset_id)
+
+        missing = set(chunk) - ok - {aid for ids in failures.values() for aid in ids}
+        if missing:
+            failures.setdefault("no_result", []).extend(sorted(missing))
+        for reason, ids in failures.items():
+            logger.warning(
+                f"Failed to add {len(ids)} assets to album {album_id} ({reason}): "
+                f"{', '.join(ids[:10])}{' ...' if len(ids) > 10 else ''}"
+            )
+        return ok
 
     def remove_assets_from_album(self, album_id: str, asset_ids: Set[str], chunk_size: int = 500) -> None:
         """

@@ -191,10 +191,11 @@ class TestUpdateAlbumSharing(unittest.TestCase):
     def _album(self, users):
         return {"id": "album-1", "albumUsers": [{"user": {"id": u}, "role": r} for u, r in users]}
 
-    def test_adds_switches_and_removes_viewers(self):
+    def test_adds_and_removes_viewers_never_demotes_editors(self):
         before = self._album([("owner-id", "owner"), ("keep", "viewer"), ("gone", "viewer"),
                               ("editor-wanted", "editor"), ("editor-other", "editor")])
-        after = self._album([("owner-id", "owner"), ("keep", "viewer"), ("new", "viewer")])
+        after = self._album([("owner-id", "owner"), ("keep", "viewer"), ("new", "viewer"),
+                             ("editor-wanted", "editor"), ("editor-other", "editor")])
         self.client.session.get.side_effect = [self._resp(before), self._resp(after)]
         self.client.session.put.return_value = self._resp([])
         self.client.session.delete.return_value = self._resp(None)
@@ -203,14 +204,29 @@ class TestUpdateAlbumSharing(unittest.TestCase):
 
         self.assertEqual(result, after)
         self.client.session.patch.assert_not_called()
-        put_calls = self.client.session.put.call_args_list
-        self.assertEqual(put_calls[0].args[0], f"{self.BASE}/users")
-        self.assertEqual(put_calls[0].kwargs["json"], {"albumUsers": [{"userId": "new", "role": "viewer"}]})
-        self.assertEqual(put_calls[1].args[0], f"{self.BASE}/user/editor-wanted")
-        self.assertEqual(put_calls[1].kwargs["json"], {"role": "viewer"})
-        self.assertEqual(len(put_calls), 2)
+        # Only the missing user is added; the wanted editor is left as editor
+        self.client.session.put.assert_called_once_with(
+            f"{self.BASE}/users", json={"albumUsers": [{"userId": "new", "role": "viewer"}]}
+        )
         # Only the unwanted viewer is removed; owner and unrelated editors stay
         self.client.session.delete.assert_called_once_with(f"{self.BASE}/user/gone")
+
+    def test_plan_counts_editor_and_owner_as_shared(self):
+        album = self._album([("owner-id", "owner"), ("ed", "editor"), ("v", "viewer")])
+        plan = ImmichClient.plan_album_sharing(album, ["owner-id", "ed", "v"])
+        self.assertEqual(plan, {"add": [], "remove": []})
+        self.assertFalse(self.client.has_sharing_changed(album, ["owner-id", "ed", "v"]))
+
+    def test_owner_in_desired_set_is_not_a_change(self):
+        """The owner's own ID in the share list must not flag a change every run."""
+        album = self._album([("owner-id", "owner"), ("v", "viewer")])
+        self.assertFalse(self.client.has_sharing_changed(album, ["owner-id", "v"]))
+
+    def test_plan_reports_add_and_remove(self):
+        album = self._album([("owner-id", "owner"), ("old", "viewer"), ("ed", "editor")])
+        plan = ImmichClient.plan_album_sharing(album, ["new"])
+        self.assertEqual(plan, {"add": ["new"], "remove": ["old"]})
+        self.assertTrue(self.client.has_sharing_changed(album, ["new"]))
 
     def test_no_changes_needed_makes_no_writes(self):
         album = self._album([("owner-id", "owner"), ("keep", "viewer")])

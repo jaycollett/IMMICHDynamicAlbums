@@ -771,6 +771,8 @@ Fuzzy matching found Y related assets
 
 ### People Filtering Issues
 
+If two people in Immich have the same name (usually face clusters that were never merged), a rule naming them matches photos of either one. The app logs a warning at startup listing the duplicate names and IDs. Merge the people in Immich to clear it.
+
 **Common mistakes:**
 
 ❌ **Using filters for OR logic:**
