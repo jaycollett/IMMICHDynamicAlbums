@@ -2,6 +2,13 @@
 
 Dated, non-obvious learnings. Newest first. Correct entries in place when they turn out wrong.
 
+## 2026-12-20: Release workflow disabled for inactivity, and the 0.7.1 CVE fix
+
+- Publishing 0.7.0 did not start `.github/workflows/release.yml`. GitHub had set the workflow to `disabled_inactivity` because its weekly schedule had run for 60 days with no repository activity (last scheduled run 2026-09-29). A disabled workflow ignores every trigger, release events included, so its schedule going quiet also stops releases. Check with `gh api repos/jaycollett/IMMICHDynamicAlbums/actions/workflows/release.yml --jq .state`, and fix with `gh workflow enable release.yml`.
+- The workflow now calls `PUT /repos/{repo}/actions/workflows/release.yml/enable` on each scheduled run (needs `actions: write`). Re-enabling an active workflow resets the 60-day clock; keepalive-workflow's API mode relies on the same behavior. The API call answers 204 on an active workflow. We won't know for sure that it resets the timer until the workflow passes 60 days without a push.
+- The 0.7.0 image failed the Trivy gate on 4 Alpine HIGHs (busybox, busybox-binsh, ssl_client, sqlite-libs) and 5 Python HIGHs. The Python findings were all inside pip's vendored libraries: `pip/_vendor/msgpack` 1.1.2, `pip/_vendor/urllib3` 2.7.0, and `pkg_resources` from setuptools 70.3.0 (Trivy reads pip's `_vendor/vendor.txt`). They were counted twice because the image had two copies of pip, one from the python:3.13-alpine base in /usr/local and one in /opt/venv. The app's own urllib3 (2.8.1) was clean.
+- The fix removes pip from both places after the venv is built, deletes the ensurepip bundled wheel, and runs `apk upgrade --no-cache` in the runtime stage. The image does not need pip at runtime. The upstream base tag still shipped Alpine 3.25.1 with the old busybox and sqlite at the time, so a fresh pull alone would not have fixed the OS findings.
+
 ## 2026-12-20: Immich v4.0.0 API changes (verified against the live server's /api/spec.json)
 
 ### Search paging and filters

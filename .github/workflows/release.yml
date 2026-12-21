@@ -19,10 +19,21 @@ jobs:
     name: Validate, Build and Publish Docker Image
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: read
       packages: write
 
     steps:
+      # GitHub disables scheduled workflows after 60 days with no repository
+      # activity, and a disabled workflow also ignores release events (this
+      # happened before 0.7.0). Re-enabling an active workflow through the
+      # API resets that clock, so each weekly run keeps the workflow alive.
+      - name: Keep workflow enabled
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/release.yml/enable"
+
       - name: Check out code
         uses: actions/checkout@v4
         with:

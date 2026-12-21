@@ -18,7 +18,10 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 # Install dependencies
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# pip is only needed to build the venv. Its vendored msgpack, urllib3 and
+# pkg_resources are what Trivy flags, so it does not ship in the venv.
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y pip
 
 # ---- Stage 2: runtime ----
 FROM python:3.13-alpine
@@ -29,7 +32,13 @@ ENV PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH"
 
-RUN apk add --no-cache libffi openssl yaml
+# apk upgrade picks up Alpine security fixes published after the base tag
+# was last rebuilt (busybox, sqlite-libs, ...). The base image's own pip is
+# removed for the same reason as the venv's: the app never runs it.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache libffi openssl yaml \
+    && /usr/local/bin/python -m pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.13/ensurepip/_bundled
 
 # Set working directory
 WORKDIR /app
