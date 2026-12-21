@@ -95,14 +95,14 @@ class TestConditionTreeConstruction:
         """Test parsing people condition with resolver."""
         # Mock people resolver
         people_resolver = Mock(spec=PeopleResolver)
-        people_resolver.resolve_people_names.return_value = ["person-id-1", "person-id-2"]
+        people_resolver.resolve_people_alternatives.return_value = [["person-id-1", "person-id-2"]]
 
         config = {"people": {"include": ["Jay", "Alice"]}}
         node = ConditionNode.from_config(config, people_resolver)
 
         assert node.node_type == ConditionType.LEAF
         assert node.condition.person_ids == ["person-id-1", "person-id-2"]
-        people_resolver.resolve_people_names.assert_called_once_with(["Jay", "Alice"])
+        people_resolver.resolve_people_alternatives.assert_called_once_with(["Jay", "Alice"])
 
     def test_multiple_filters_in_leaf(self):
         """Test leaf condition with multiple filters."""

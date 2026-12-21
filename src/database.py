@@ -3,11 +3,16 @@ SQLite database for tracking analyzed assets and their album memberships.
 """
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Set
 
 
 logger = logging.getLogger(__name__)
+
+
+def _utc_now_iso() -> str:
+    """Current UTC time as a naive ISO string, the format already stored."""
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
 
 class Database:
@@ -84,7 +89,7 @@ class Database:
             version: Schema version to set
         """
         cursor = self.conn.cursor()
-        now = datetime.utcnow().isoformat()
+        now = _utc_now_iso()
 
         cursor.execute("""
             INSERT INTO schema_version (version, applied_at)
@@ -252,7 +257,7 @@ class Database:
             taken_date: ISO timestamp when asset was taken
         """
         cursor = self.conn.cursor()
-        now = datetime.utcnow().isoformat()
+        now = _utc_now_iso()
 
         cursor.execute("""
             INSERT INTO analyzed_assets (asset_id, first_seen, last_analyzed, asset_type, taken_date)
@@ -288,7 +293,7 @@ class Database:
             return
 
         cursor = self.conn.cursor()
-        now = datetime.utcnow().isoformat()
+        now = _utc_now_iso()
 
         # Use executemany for better performance with large batches
         values = [(rule_id, album_id, album_name, asset_id, now, match_type) for asset_id in asset_ids]
@@ -358,7 +363,7 @@ class Database:
             ID of the sync run
         """
         cursor = self.conn.cursor()
-        now = datetime.utcnow().isoformat()
+        now = _utc_now_iso()
 
         cursor.execute("""
             INSERT INTO sync_runs (started_at, status)
@@ -389,7 +394,7 @@ class Database:
             error_message: Optional error message if failed
         """
         cursor = self.conn.cursor()
-        now = datetime.utcnow().isoformat()
+        now = _utc_now_iso()
 
         cursor.execute("""
             UPDATE sync_runs SET

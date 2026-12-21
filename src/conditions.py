@@ -8,7 +8,7 @@ with AND/OR logic. Conditions can be nested to arbitrary depth to express querie
 - ((filter1 AND filter2) OR (filter3 AND filter4))
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set
 
@@ -50,9 +50,14 @@ class FilterCondition:
     # Resolution filter (list of [width, height] pairs)
     resolution: Optional[List[List[int]]] = None
 
+    # Set when the condition can never match (e.g. an unresolved person, or
+    # AND-merged asset types with no overlap). Evaluates to an empty set.
+    match_nothing: bool = False
+
     def has_filters(self) -> bool:
         """Check if this condition has any filters set."""
         return any([
+            self.match_nothing,
             self.is_favorite is not None,
             self.asset_types is not None,
             self.camera_make is not None,
@@ -67,6 +72,8 @@ class FilterCondition:
         parts = []
         if self.is_favorite is not None:
             parts.append(f"favorite={self.is_favorite}")
+        if self.match_nothing:
+            parts.append("match_nothing")
         if self.asset_types:
             parts.append(f"types={self.asset_types}")
         if self.camera_make:
@@ -188,6 +195,7 @@ class ConditionNode:
             LEAF ConditionNode
         """
         condition = FilterCondition()
+        people_alternatives: Optional[List[List[str]]] = None
 
         # Parse is_favorite
         if "is_favorite" in config:
@@ -213,11 +221,14 @@ class ConditionNode:
             if isinstance(people, dict):
                 include_people = people.get("include", [])
 
-                # Resolve people names to IDs
+                # Resolve people names to IDs. A name shared by several
+                # people resolves to several ID combinations, ORed below.
                 if include_people and people_resolver:
-                    person_ids = people_resolver.resolve_people_names(include_people)
-                    if person_ids:
-                        condition.person_ids = person_ids
+                    alternatives = people_resolver.resolve_people_alternatives(include_people)
+                    if alternatives and len(alternatives) > 1:
+                        people_alternatives = alternatives
+                    elif alternatives:
+                        condition.person_ids = alternatives[0]
                     else:
                         logger.warning(f"No valid people found for: {include_people}")
                         # Set to empty list to indicate filter was requested but no matches
@@ -239,6 +250,12 @@ class ConditionNode:
                 if include_resolutions:
                     condition.resolution = include_resolutions
 
+        if people_alternatives:
+            return cls(ConditionType.OR, children=[
+                cls(ConditionType.LEAF, condition=replace(condition, person_ids=combo))
+                for combo in people_alternatives
+            ])
+
         return cls(ConditionType.LEAF, condition=condition)
 
     def evaluate(
@@ -246,6 +263,7 @@ class ConditionNode:
         client,
         base_assets: Optional[Set[str]] = None,
         date_filters: Optional[Dict] = None,
+        unknown_asset_ids: Optional[Set[str]] = None,
     ) -> Set[str]:
         """
         Recursively evaluate the condition tree.
@@ -254,12 +272,14 @@ class ConditionNode:
             client: ImmichClient instance for API calls
             base_assets: Optional set of assets to filter (from date-range query)
             date_filters: Optional dict with date range filters to apply
+            unknown_asset_ids: Optional set that collects assets whose match
+                could not be decided (left out of the result)
 
         Returns:
             Set of asset IDs that match this condition
         """
         if self.node_type == ConditionType.LEAF:
-            return self._evaluate_leaf(client, base_assets, date_filters)
+            return self._evaluate_leaf(client, base_assets, date_filters, unknown_asset_ids)
 
         elif self.node_type == ConditionType.AND:
             # Intersection of all children
@@ -268,21 +288,31 @@ class ConditionNode:
 
             logger.debug(f"AND node evaluating {len(self.children)} children")
             result = None
+            # Assets that match or might match every child so far. An asset
+            # left undecided by one child stays undecided only if no sibling
+            # rules it out.
+            possible: Optional[Set[str]] = None
             for i, child in enumerate(self.children):
                 logger.debug(f"AND child {i+1}/{len(self.children)}: {child.node_type}")
-                child_result = child.evaluate(client, base_assets, date_filters)
+                child_unknown: Optional[Set[str]] = set() if unknown_asset_ids is not None else None
+                child_result = child.evaluate(client, base_assets, date_filters, child_unknown)
                 logger.debug(f"AND child {i+1} returned {len(child_result)} assets")
-                if result is None:
+                child_possible = child_result | (child_unknown or set())
+                if result is None or possible is None:
                     result = child_result
+                    possible = child_possible
                 else:
                     result = result & child_result
+                    possible = possible & child_possible
                     logger.debug(f"AND intersection: {len(result)} assets remain")
 
-                # Early exit if result is empty
-                if not result:
+                # Early exit once nothing can match
+                if not possible:
                     logger.debug("AND early exit: empty result")
                     return set()
 
+            if unknown_asset_ids is not None and possible is not None and result is not None:
+                unknown_asset_ids |= possible - result
             return result if result is not None else set()
 
         elif self.node_type == ConditionType.OR:
@@ -291,7 +321,7 @@ class ConditionNode:
             logger.debug(f"OR node evaluating {len(self.children)} children")
             for i, child in enumerate(self.children):
                 logger.debug(f"OR child {i+1}/{len(self.children)}: {child.node_type}")
-                child_result = child.evaluate(client, base_assets, date_filters)
+                child_result = child.evaluate(client, base_assets, date_filters, unknown_asset_ids)
                 logger.debug(f"OR child {i+1} returned {len(child_result)} assets")
                 result = result | child_result
                 logger.debug(f"OR union: {len(result)} assets total")
@@ -306,6 +336,7 @@ class ConditionNode:
         client,
         base_assets: Optional[Set[str]],
         date_filters: Optional[Dict],
+        unknown_asset_ids: Optional[Set[str]] = None,
     ) -> Set[str]:
         """
         Evaluate a leaf condition by making API call(s).
@@ -318,6 +349,10 @@ class ConditionNode:
         Returns:
             Set of asset IDs matching this leaf condition
         """
+        if self.condition and self.condition.match_nothing:
+            logger.debug("Condition can never match - returning empty set")
+            return set()
+
         if not self.condition or not self.condition.has_filters():
             # No filters - return base assets or empty set
             return base_assets if base_assets is not None else set()
@@ -365,6 +400,8 @@ class ConditionNode:
                 asset_ids,
                 self.condition.resolution
             )
+            if unknown_asset_ids is not None:
+                unknown_asset_ids |= resolution_filter.failed_asset_ids
 
         # TODO: Client-side filtering for tags when implemented
 
@@ -449,7 +486,7 @@ class ConditionNode:
                     )
                     if not combined_condition.asset_types:
                         # Empty intersection - no results possible
-                        return ConditionNode(ConditionType.LEAF, condition=FilterCondition())
+                        return ConditionNode(ConditionType.LEAF, condition=FilterCondition(match_nothing=True))
                 else:
                     combined_condition.asset_types = cond.asset_types
 
@@ -465,13 +502,23 @@ class ConditionNode:
                     return None
                 combined_condition.camera_model = cond.camera_model
 
-            if cond.person_ids:
+            if cond.match_nothing or (cond.person_ids is not None and not cond.person_ids):
+                # One AND operand can never match (e.g. unresolved person)
+                return ConditionNode(ConditionType.LEAF, condition=FilterCondition(match_nothing=True))
+
+            if cond.person_ids is not None:
                 if combined_condition.person_ids is not None:
                     # Can't combine multiple people filters in single API call
                     # Each people filter needs its own API call for proper OR/AND logic
                     # (API uses AND logic: multiple personIds = ALL people must be present)
                     return None
                 combined_condition.person_ids = cond.person_ids
+
+            if cond.resolution:
+                if combined_condition.resolution and combined_condition.resolution != cond.resolution:
+                    # Two different resolution filters - keep them as separate AND leaves
+                    return None
+                combined_condition.resolution = cond.resolution
 
         # Successfully combined all conditions
         logger.debug(f"Combined {len(self.children)} AND leaves into single condition")
@@ -503,6 +550,9 @@ class ResolutionFilter:
         """
         self.client = client
         self.max_workers = max_workers
+        # Assets whose metadata could not be fetched in the last run. Their
+        # resolution is unknown, so they are neither matches nor non-matches.
+        self.failed_asset_ids: Set[str] = set()
 
     def filter_by_resolution(
         self,
@@ -533,28 +583,38 @@ class ResolutionFilter:
         matching_assets = set()
         asset_id_list = list(asset_ids)
 
-        def check_single_asset(asset_id: str) -> Optional[str]:
-            """Check if single asset matches resolution filter."""
+        def check_single_asset(asset_id: str) -> Optional[bool]:
+            """True/False for match/no match; None if the metadata fetch failed."""
             try:
                 asset_data = self.client.get_asset_metadata(asset_id)
-                resolution = self._extract_resolution(asset_data)
-
-                if resolution and resolution in target_set:
-                    return asset_id
-                return None
-
             except Exception as e:
                 logger.warning(f"Failed to fetch metadata for asset {asset_id}: {str(e)}")
                 return None
 
+            try:
+                resolution = self._extract_resolution(asset_data)
+            except (TypeError, ValueError) as e:
+                logger.warning(f"Unreadable resolution metadata for asset {asset_id}: {str(e)}")
+                return False
+            return bool(resolution and resolution in target_set)
+
+        self.failed_asset_ids = set()
+
         # Process in parallel
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = [executor.submit(check_single_asset, aid) for aid in asset_id_list]
-            for future in futures:
+            futures = {aid: executor.submit(check_single_asset, aid) for aid in asset_id_list}
+            for aid, future in futures.items():
                 result = future.result()
-                if result:
-                    matching_assets.add(result)
+                if result is None:
+                    self.failed_asset_ids.add(aid)
+                elif result:
+                    matching_assets.add(aid)
 
+        if self.failed_asset_ids:
+            logger.warning(
+                f"Resolution unknown for {len(self.failed_asset_ids)} assets (metadata fetch failed); "
+                "they are not added and existing album membership is kept"
+            )
         logger.info(f"Resolution filter matched {len(matching_assets)} assets")
         return matching_assets
 

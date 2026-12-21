@@ -55,10 +55,12 @@ A powerful Docker-based Python application that automatically creates and manage
   - `asset.read` - Search assets
   - `album.read` - List albums
   - `album.create` - Create albums
-  - `album.update` - Update album sharing _(for sharing features)_
+  - `album.update` - Update albums
+  - `albumUser.create`, `albumUser.update`, `albumUser.delete` - Change album sharing _(for sharing features)_
   - `albumAsset.create` - Add assets to albums
   - `albumAsset.delete` - Remove assets _(only for `sync` mode)_
   - `user.read` - List users _(only for sharing features)_
+  - `person.read` - List people _(only for people filters)_
 
 ### 1. Create an Immich API Key
 
@@ -430,6 +432,7 @@ rules:
 | `ALLOW_FUZZY_MATCH` | No | `false` | Enable fuzzy matching globally |
 | `SHARE_WITH_ALL_USERS` | No | `false` | Share all albums with all users |
 | `SHARE_USER_IDS` | No | - | Comma-separated emails to share with |
+| `IMMICH_MAX_REQUESTS_PER_SECOND` | No | `25` | Ceiling on API requests per second across all threads (`0` disables). Rate-limited (429) responses are retried with backoff. |
 
 ### Rule Configuration (config.yaml)
 
@@ -768,6 +771,8 @@ Fuzzy matching found Y related assets
 
 ### People Filtering Issues
 
+If two people in Immich have the same name (usually face clusters that were never merged), a rule naming them matches photos of either one. The app logs a warning at startup listing the duplicate names and IDs. Merge the people in Immich to clear it.
+
 **Common mistakes:**
 
 ❌ **Using filters for OR logic:**
@@ -796,7 +801,7 @@ conditions:
 ### Sharing Not Working
 
 **Verify:**
-- ✅ API key has `user.read` and `album.update` permissions
+- ✅ API key has `user.read` and `albumUser.create`/`albumUser.update`/`albumUser.delete` permissions
 - ✅ Email addresses exactly match Immich users
 - ✅ Shared users exist in Immich
 - ✅ Not in dry-run mode (sharing skipped in dry-run)

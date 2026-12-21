@@ -3,12 +3,14 @@ Main application entry point for Immich Dynamic Albums.
 """
 import argparse
 import logging
+import math
 import os
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
-from immich_client import ImmichClient
+from immich_client import DEFAULT_MAX_REQUESTS_PER_SECOND, ImmichClient
 from database import Database
 from rules import RuleEngine, UserResolver, PeopleResolver
 
@@ -22,6 +24,30 @@ def setup_logging(log_level: str = "INFO"):
             logging.StreamHandler(sys.stdout)
         ]
     )
+
+
+def parse_max_requests_per_second(raw: Optional[str]) -> float:
+    """
+    Parse IMMICH_MAX_REQUESTS_PER_SECOND.
+
+    Unset or blank means the default. 0 turns pacing off. Anything that is
+    not a finite, non-negative number is a startup error.
+    """
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_REQUESTS_PER_SECOND
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ValueError(
+            f"IMMICH_MAX_REQUESTS_PER_SECOND must be a number (got {raw!r}). "
+            "Use 0 to turn request pacing off."
+        ) from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"IMMICH_MAX_REQUESTS_PER_SECOND must be 0 or a positive number (got {raw!r}). "
+            "Use 0 to turn request pacing off."
+        )
+    return value
 
 
 def load_env_config() -> dict:
@@ -44,6 +70,10 @@ def load_env_config() -> dict:
         "share_with_all_users": share_with_all,
         "share_user_emails": share_user_emails,
         "allow_fuzzy_match": allow_fuzzy_match,
+        # Client-wide request ceiling; 0 disables pacing.
+        "max_requests_per_second": parse_max_requests_per_second(
+            os.getenv("IMMICH_MAX_REQUESTS_PER_SECOND")
+        ),
     }
 
     # Validate required config
@@ -238,7 +268,11 @@ def main():
     db_dir.mkdir(parents=True, exist_ok=True)
 
     # Initialize components
-    client = ImmichClient(env_config["base_url"], env_config["api_key"])
+    client = ImmichClient(
+        env_config["base_url"],
+        env_config["api_key"],
+        max_requests_per_second=env_config["max_requests_per_second"],
+    )
     db = Database(args.db_path)
 
     # Create PeopleResolver before RuleEngine (needed for condition tree building)

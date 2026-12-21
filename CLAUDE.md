@@ -30,13 +30,18 @@ docker-compose run --rm immich-dynamic-albums python src/main.py --dry-run --onc
 
 - `IMMICH_API_KEY` (required), `IMMICH_BASE_URL` (required, must end with `/api`)
 - `SLEEP_INTERVAL_SECONDS`, `LOG_LEVEL`, `DEFAULT_TIMEZONE` (default: America/New_York)
+- `IMMICH_MAX_REQUESTS_PER_SECOND` (default 25, 0 disables); 429s are retried with backoff
 - `SHARE_WITH_ALL_USERS`, `SHARE_USER_IDS` (comma-separated emails)
 
 ## Non-obvious semantics
 
 - **Conditions**: `conditions:` block supports nested AND/OR. `filters:` uses implicit AND. Cannot mix both.
 - **People filter**: Immich API uses AND logic for multiple people. Use OR conditions for "any of these people".
+- **Immich v4 search**: filters go in the `filter` object and paging follows `nextCursor`. The deprecated top-level filters never return a cursor. See docs/SESSION_KNOWLEDGE.md.
+- **Trash**: v4 `filter` searches include trashed assets unless `trashedAt: {eq: null}` is sent; the client adds it.
+- **Duplicate person names** match photos of any same-named person (OR); a startup warning lists them.
+- **Sync mode** never removes an asset whose match could not be checked (e.g. failed resolution metadata fetch).
 
 ## API Permissions Required
 
-asset.read, album.read, album.create, album.update, albumAsset.create, albumAsset.delete (sync mode only), user.read (if sharing enabled)
+asset.read, album.read, album.create, album.update, albumAsset.create, albumAsset.delete (sync mode only), person.read (people filters), user.read + albumUser.create/update/delete (if sharing enabled)
