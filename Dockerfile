@@ -5,7 +5,7 @@
 # and the runtime layer carries no Debian CVE backlog.
 
 # ---- Stage 1: build the virtualenv ----
-FROM python:3.13-alpine AS builder
+FROM python:3.15-alpine AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -24,7 +24,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && pip uninstall -y pip
 
 # ---- Stage 2: runtime ----
-FROM python:3.13-alpine
+FROM python:3.15-alpine
 
 # Set Python path
 ENV PYTHONPATH=/app \
